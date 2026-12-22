@@ -1,0 +1,20 @@
+pub mod activities;
+pub mod cli;
+pub mod client;
+pub mod decoration;
+pub mod git_worker;
+pub mod ipc;
+pub mod kdl_state;
+pub mod key_encode;
+pub mod lua_plugin;
+pub mod model;
+pub mod paths;
+pub mod pty;
+pub mod render;
+pub mod repl;
+pub mod search;
+pub mod server;
+pub mod vt_stream;
+
+pub const BUNDLED_SKILL_MD: &str = include_str!("../assets/SKILL.md");
+pub const BUNDLED_PI_EXTENSION_TS: &str = include_str!("../assets/pi-extension.ts");
