@@ -184,12 +184,23 @@ impl KeyChord {
                 mods,
                 key: KeyBase::Char(ch.to_ascii_lowercase()),
             }
-        } else if mods.any_chord_mod() && ch.is_ascii_alphabetic() {
-            Self {
-                mods,
-                key: KeyBase::Char(ch.to_ascii_lowercase()),
+        } else if ch.is_ascii_alphabetic() {
+            if mods.any_chord_mod() {
+                Self {
+                    mods,
+                    key: KeyBase::Char(ch.to_ascii_lowercase()),
+                }
+            } else {
+                Self {
+                    mods,
+                    key: KeyBase::Char(ch),
+                }
             }
         } else {
+            // Shifted punctuation (e.g. '?', '{', '}', '|', '+') already encodes shift in the char.
+            if !mods.any_chord_mod() {
+                mods.shift = false;
+            }
             Self {
                 mods,
                 key: KeyBase::Char(ch),

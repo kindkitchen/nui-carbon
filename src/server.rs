@@ -232,9 +232,17 @@ impl Coordinator {
         };
         self.sync_bin_for_session(&sid, owner.session_decoration.as_ref());
 
+        let active_main_tid = sess.active_pane().map(|p| p.terminal.clone());
         for term in &mut sess.terminals {
             let key = (sid.clone(), term.id.clone());
             let mut rt = RuntimeTerminal::new(24, 80);
+            // Auto-revive an exited active main-pane shell on cold server bootstrap
+            // (preserving intentional `stopped` terminals).
+            if term.status == TerminalStatus::Exited
+                && active_main_tid.as_deref() == Some(term.id.as_str())
+            {
+                term.status = TerminalStatus::Running;
+            }
             if term.status == TerminalStatus::Running {
                 match LivePtyProcess::spawn(
                     &sid,
@@ -521,10 +529,6 @@ impl Coordinator {
         let _ = conn.enqueue(&Response::Attached {
             client_id: cid.clone(),
             session_id: sid.clone(),
-        });
-        // Query outer terminal foreground/background palette and dark/light color scheme!
-        let _ = conn.enqueue(&Response::OuterPassthrough {
-            sequence: "\x1b]10;?\x07\x1b]11;?\x07\x1b[?996n".to_string(),
         });
 
         let client = ConnectedClient {
@@ -1080,6 +1084,12 @@ impl Coordinator {
             }
         }
 
+        // Allow `Ctrl+Alt+I` (`InsertMode`) to escape from ANY prompt, help, search, or drawer!
+        if self.match_global_action(&eff, &kev) == Some(ActionId::InsertMode) {
+            self.execute_action(cid, ActionId::InsertMode);
+            return;
+        }
+
         // 4. Inline grapheme-aware prompt (`a` / `r`)
         if self.clients.get(cid).is_some_and(|c| c.prompt.is_some()) {
             self.handle_prompt_key(cid, &kev.chord);
@@ -1172,7 +1182,38 @@ impl Coordinator {
             return;
         }
 
-        // 13. Main pane: Normal vs Insert mode
+        // 13. Main pane: if focused terminal is stopped/exited, provide direct interactive controls!
+        if self.active_main_pane_is_dead(cid) {
+            match (&kev.chord.key, kev.chord.mods.shift) {
+                (KeyBase::Enter, _) => {
+                    self.restart_active_main_pane(cid);
+                    return;
+                }
+                (KeyBase::Char('?'), _) => {
+                    self.execute_action(cid, ActionId::Help);
+                    return;
+                }
+                (KeyBase::Char('q'), false) => {
+                    self.execute_action(cid, ActionId::DetachClient);
+                    return;
+                }
+                (KeyBase::Char('q'), true) => {
+                    self.execute_action(cid, ActionId::QuitCatalog);
+                    return;
+                }
+                (KeyBase::Char('x'), false) => {
+                    self.close_focused_pane(cid);
+                    return;
+                }
+                (KeyBase::Esc, _) | (KeyBase::Char('t'), false) => {
+                    self.open_or_raise_navigation(cid);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // 14. Main pane: Normal vs Insert mode
         let mode = self
             .clients
             .get(cid)
@@ -1185,7 +1226,30 @@ impl Coordinator {
                     return;
                 }
                 // Check Lua `keys.view.<key>` plugin action!
-                let _ = self.try_invoke_lua_key(cid, false, &kev, &eff);
+                if self.try_invoke_lua_key(cid, false, &kev, &eff) {
+                    return;
+                }
+                // Ergonomic Normal-mode fallbacks (`i`/`Enter` -> Insert, `t` -> Nav, `/` -> Search, `q` -> Detach, `Q` -> Quit)
+                if !kev.chord.mods.any_chord_mod() {
+                    match (&kev.chord.key, kev.chord.mods.shift) {
+                        (KeyBase::Char('i'), false) | (KeyBase::Enter, _) => {
+                            self.execute_action(cid, ActionId::InsertMode);
+                        }
+                        (KeyBase::Char('t'), false) => {
+                            self.open_or_raise_navigation(cid);
+                        }
+                        (KeyBase::Char('/'), false) => {
+                            self.execute_action(cid, ActionId::GlobalSearch);
+                        }
+                        (KeyBase::Char('q'), false) => {
+                            self.execute_action(cid, ActionId::DetachClient);
+                        }
+                        (KeyBase::Char('q'), true) => {
+                            self.execute_action(cid, ActionId::QuitCatalog);
+                        }
+                        _ => {}
+                    }
+                }
             }
             ClientMode::Insert => {
                 // Check modified Lua `keys.view.<key>` chords even in Insert mode if Ctrl/Alt/Super held.
@@ -1386,25 +1450,47 @@ impl Coordinator {
                 }
             }
             ActionId::InsertMode => {
-                if let Some(c) = self.clients.get_mut(cid) {
-                    if let Some(edge) = c.presence.front_drawer() {
-                        let sid = c.presence.session.clone();
-                        let row = self
-                            .sessions
-                            .get(&sid)
-                            .map(|o| o.state.containers.get(edge).focused_row)
-                            .unwrap_or(DrawerRow::Content);
-                        if matches!(row, DrawerRow::Global | DrawerRow::Local) {
-                            c.drawer_insert_mode = true;
-                            c.dirty = true;
-                            return;
+                let mut enter_drawer_term = false;
+                if let Some(c) = self.clients.get(cid) {
+                    if c.prompt.is_none()
+                        && !c.presence.help_open
+                        && !c.presence.search_popup.open
+                        && c.presence.direct_surface.is_none()
+                    {
+                        if let Some(edge) = c.presence.front_drawer() {
+                            let row = self
+                                .sessions
+                                .get(&c.presence.session)
+                                .map(|o| o.state.containers.get(edge).focused_row)
+                                .unwrap_or(DrawerRow::Content);
+                            if matches!(row, DrawerRow::Global | DrawerRow::Local) {
+                                enter_drawer_term = true;
+                            }
                         }
                     }
+                }
+                if enter_drawer_term {
+                    if let Some(c) = self.clients.get_mut(cid) {
+                        c.drawer_insert_mode = true;
+                        c.dirty = true;
+                    }
+                    return;
+                }
+                if let Some(c) = self.clients.get_mut(cid) {
+                    c.prompt = None;
+                    c.presence.help_open = false;
+                    c.presence.search_popup.open = false;
                     c.presence.direct_surface = None;
                     c.presence.navigation = false;
+                    c.presence.open_drawers.clear();
+                    c.drawer_insert_mode = false;
                     c.mode = ClientMode::Insert;
                     c.dirty = true;
                 }
+                if self.active_main_pane_is_dead(cid) {
+                    self.restart_active_main_pane(cid);
+                }
+                self.persist_catalog_clients();
             }
             ActionId::RawEscape => {
                 if let Some((sid, tid)) = self.active_input_terminal_for_client(cid) {
@@ -1525,6 +1611,34 @@ impl Coordinator {
         let owner = self.sessions.get(&c.presence.session)?;
         let pane = owner.state.active_pane()?;
         Some((owner.state.id.clone(), pane.terminal.clone()))
+    }
+
+    fn active_main_pane_is_dead(&self, cid: &str) -> bool {
+        let Some((sid, tid)) = self.active_terminal_for_client(cid) else {
+            return false;
+        };
+        let status_dead = self
+            .sessions
+            .get(&sid)
+            .and_then(|o| o.state.terminal_by_id(&tid))
+            .is_some_and(|t| t.status != TerminalStatus::Running);
+        let proc_dead = self
+            .runtime_terminals
+            .get(&(sid, tid))
+            .is_none_or(|rt| rt.process.is_none());
+        status_dead || proc_dead
+    }
+
+    fn restart_active_main_pane(&mut self, cid: &str) {
+        let Some((sid, uid)) = self
+            .clients
+            .get(cid)
+            .and_then(|c| self.sessions.get(&c.presence.session))
+            .and_then(|o| Some((o.state.id.clone(), o.state.active_pane()?.uid)))
+        else {
+            return;
+        };
+        self.jump_client_to_pane(cid, &sid, uid, None, true);
     }
 
     fn active_input_terminal_for_client(&self, cid: &str) -> Option<(String, String)> {

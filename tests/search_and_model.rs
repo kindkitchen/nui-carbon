@@ -296,3 +296,81 @@ fn non_latin_layout_independent_chords_grapheme_editor_and_repl_strict_y() {
     let out_lower = repl.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
     assert_eq!(out_lower, ReplStepOutcome::Execute(BuiltReplCommand::List));
 }
+
+#[test]
+fn tty_input_parser_swallows_osc_replies_and_matches_shifted_question_legacy_and_macos_option() {
+    use nui_carbon::decoration::{ActionId, EffectiveDecoration, KeyBase, KeyScope};
+    use nui_carbon::ipc::ClientEvent;
+
+    let eff = EffectiveDecoration::default();
+    let mut parser = TtyInputParser::new();
+
+    // 1. Outer terminal replies to Kitty + OSC 10/11 + CSI ?997;1n + DA1 must NEVER emit fake key events!
+    let evs = parser.feed_bytes(
+        b"\x1b[?1u\x1b]10;rgb:dddd/dddd/dddd\x07\x1b]11;rgb:1111/1212/1313\x1b\\\x1b[?997;1n\x1b[?62;4c",
+    );
+    assert!(parser.kitty_supported);
+    assert!(parser.da1_received);
+    assert!(
+        !evs.iter().any(|e| matches!(e, ClientEvent::Key(_))),
+        "terminal query replies must never leak as fake keystrokes: {evs:?}"
+    );
+
+    // 2. `?` matches Help whether reported as plain `?`, crossterm `Char('?') + SHIFT`, or Kitty `CSI 47:63;2u`!
+    let help_chord = KeyChord::parse("?").unwrap();
+    let ct_q = WireKeyEvent::from_crossterm(KeyEvent::new(
+        KeyCode::Char('?'),
+        KeyModifiers::SHIFT,
+    ))
+    .unwrap();
+    assert_eq!(ct_q.chord, help_chord);
+
+    let kitty_q = parser.feed_bytes(b"\x1b[47:63;2u");
+    match &kitty_q[0] {
+        ClientEvent::Key(k) => {
+            assert_eq!(eff.match_action(KeyScope::Normal, &k.chord), Some(ActionId::Help));
+        }
+        other => panic!("expected Key, got {other:?}"),
+    }
+
+    // 3. Legacy `\x1b\t` (Ctrl+Alt+I), `\x1b\x7f` (Ctrl+Alt+Backspace), `\x1b\x1f` (Ctrl+Alt+/), `\x1b\x1c` (Ctrl+Alt+\)
+    let legacy_evs = parser.feed_bytes(b"\x1b\t\x1b\x7f\x1b\x1f\x1b\x1c");
+    assert_eq!(legacy_evs.len(), 4);
+    let check_global = |ev: &ClientEvent, expected: ActionId| {
+        let ClientEvent::Key(k) = ev else {
+            panic!("expected key");
+        };
+        let found = k
+            .candidate_chords()
+            .into_iter()
+            .flatten()
+            .find_map(|c| eff.match_action(KeyScope::Global, c));
+        assert_eq!(found, Some(expected));
+    };
+    check_global(&legacy_evs[0], ActionId::InsertMode);
+    check_global(&legacy_evs[1], ActionId::NormalMode);
+    check_global(&legacy_evs[2], ActionId::GlobalSearch);
+    check_global(&legacy_evs[3], ActionId::NavLsAll);
+
+    // 4. macOS Option-key Unicode character (`ˆ` = Option+I with CONTROL -> Ctrl+Alt+I!)
+    let macos_opt_i = WireKeyEvent::from_crossterm(KeyEvent::new(
+        KeyCode::Char('ˆ'),
+        KeyModifiers::CONTROL,
+    ))
+    .unwrap();
+    let matched_opt = macos_opt_i
+        .candidate_chords()
+        .into_iter()
+        .flatten()
+        .find_map(|c| eff.match_action(KeyScope::Global, c));
+    assert_eq!(matched_opt, Some(ActionId::InsertMode));
+
+    // 5. Lone `\x1b` flushes cleanly to `KeyBase::Esc` after timeout
+    assert!(parser.feed_bytes(b"\x1b").is_empty());
+    assert!(parser.has_pending_esc());
+    let esc_evs = parser.flush_pending_esc();
+    match &esc_evs[0] {
+        ClientEvent::Key(k) => assert_eq!(k.chord.key, KeyBase::Esc),
+        other => panic!("expected Esc key, got {other:?}"),
+    }
+}

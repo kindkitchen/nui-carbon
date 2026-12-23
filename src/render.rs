@@ -623,7 +623,7 @@ pub fn render_client_frame(ctx: &mut RenderViewContext<'_>) -> RenderedClientFra
         draw_status_badge(
             &mut buf,
             full_area,
-            " NORMAL (? help, Ctrl+Alt+I insert) ",
+            " NORMAL │ i/Enter: insert │ t: nav │ /: search │ ?: help │ q: detach ",
             ctx.decoration.theme.accent,
         );
     }
@@ -1002,44 +1002,83 @@ fn draw_single_pane(
         .mouse_drag
         .filter(|d| d.terminal_key == key);
 
+    let term_spec = sess.terminal_by_id(&pane.terminal);
+    let term_dead = term_spec.is_some_and(|t| t.status != TerminalStatus::Running)
+        || ctx
+            .runtime_terminals
+            .get(&key)
+            .is_none_or(|rt| rt.process.is_none());
+
     let term_cursor = if let Some(rt) = ctx.runtime_terminals.get_mut(&key) {
         draw_vt_screen(buf, inner, &mut rt.emulator, scroll, drag_for_this)
     } else {
         None
     };
 
-    // Welcome shortcut card on newly created idle pane placements (non-blocking!).
-    if ctx.welcome_panes.contains(&pane.uid) && inner.width >= 34 && inner.height >= 5 {
-        let cw = 36.min(inner.width - 2);
-        let ch = 4;
+    if term_dead && inner.width >= 38 && inner.height >= 7 {
+        let status_label = term_spec
+            .map(|t| t.status.as_str())
+            .unwrap_or("exited");
+        let cmd_label = term_spec
+            .map(|t| format!("{} ({})", t.command, t.cwd))
+            .unwrap_or_default();
+        let cw = 54.min(inner.width - 2);
+        let ch = 7;
+        let card = Rect::new(
+            inner.x + (inner.width - cw) / 2,
+            inner.y + (inner.height - ch) / 2,
+            cw,
+            ch,
+        );
+        Clear.render(card, buf);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Thick)
+            .border_style(Style::default().fg(ctx.decoration.theme.notice))
+            .title(format!(" Pane '{}' — {} ", pane.name, status_label));
+        let ci = block.inner(card);
+        block.render(card, buf);
+        let lines = [
+            (cmd_label.as_str(), ctx.decoration.theme.muted),
+            ("Enter        Restart shell in place", Color::White),
+            ("t / Esc      Open navigation", Color::White),
+            ("?            Open shortcut help", Color::White),
+            ("q            Detach viewer   (x: close pane)", Color::Gray),
+        ];
+        for (idx, (txt, col)) in lines.iter().enumerate() {
+            if (idx as u16) < ci.height {
+                write_clipped(buf, ci.x, ci.y + idx as u16, ci.width, txt, Style::default().fg(*col));
+            }
+        }
+    } else if ctx.welcome_panes.contains(&pane.uid) && inner.width >= 40 && inner.height >= 6 {
+        let cw = 42.min(inner.width - 2);
+        let ch = 6;
         let cx = inner.x + inner.width - cw - 1;
         let cy = inner.y + inner.height - ch - 1;
         let card = Rect::new(cx, cy, cw, ch);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(ctx.decoration.theme.muted))
-            .title(" nui-carbon ");
+            .title(" nui-carbon (auto-hides on typing) ");
         let cinner = block.inner(card);
         block.render(card, buf);
-        if cinner.height >= 1 {
-            write_clipped(
-                buf,
-                cinner.x,
-                cinner.y,
-                cinner.width,
-                "Ctrl+Alt+BS normal | ? help",
-                Style::default().fg(ctx.decoration.theme.muted),
-            );
-        }
-        if cinner.height >= 2 {
-            write_clipped(
-                buf,
-                cinner.x,
-                cinner.y + 1,
-                cinner.width,
-                "Ctrl+Alt+T nav | Ctrl+Alt+P split",
-                Style::default().fg(ctx.decoration.theme.muted),
-            );
+        let hints = [
+            "Type directly in shell (Insert mode)",
+            "Ctrl+Alt+BS  Normal mode (? for help)",
+            "Ctrl+Alt+T   Sessions & navigation",
+            "Ctrl+Alt+P   Splits (s/v/hjkl/x)",
+        ];
+        for (idx, h) in hints.iter().enumerate() {
+            if (idx as u16) < cinner.height {
+                write_clipped(
+                    buf,
+                    cinner.x,
+                    cinner.y + idx as u16,
+                    cinner.width,
+                    h,
+                    Style::default().fg(ctx.decoration.theme.muted),
+                );
+            }
         }
     }
 
@@ -1322,7 +1361,7 @@ fn draw_drawer_terminal_row(
     };
     let mut bar = format!("{row_label}:");
     if list.tabs.is_empty() {
-        bar.push_str(" (empty - press 'a' to add tab)");
+        bar.push_str(" (empty — a: add tab | Tab: switch row | Esc: close)");
     } else {
         for (i, t) in list.tabs.iter().enumerate() {
             if i + 1 == list.active {
@@ -1330,6 +1369,9 @@ fn draw_drawer_terminal_row(
             } else {
                 bar.push_str(&format!(" {}", t.name));
             }
+        }
+        if focused {
+            bar.push_str("  (Enter: type | a: add | r: rename | x: close | [/]: switch | Tab: row)");
         }
     }
     write_clipped(buf, area.x, area.y, area.width, &bar, header_style);
@@ -1420,7 +1462,27 @@ fn draw_navigation_surface(
             .add_modifier(Modifier::BOLD),
     );
 
-    let body = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    let body = if area.height >= 4 {
+        let footer_y = area.y + area.height - 1;
+        let hint = if tab.query_typing {
+            " Type query (AND, |, 'exact, ^pre, suf$, !not) │ Enter: freeze list │ Esc: cancel "
+        } else if tab.query_frozen {
+            " j/k: browse frozen matches │ Enter: jump │ /: edit query │ Esc: clear "
+        } else {
+            " hjkl/Arrows: move │ Enter: open/restart │ a: add │ r: rename │ x: remove │ [/]: view │ /: search │ ?: help │ q: detach │ Esc: close "
+        };
+        write_clipped(
+            buf,
+            area.x,
+            footer_y,
+            area.width,
+            hint,
+            Style::default().fg(ctx.decoration.theme.muted),
+        );
+        Rect::new(area.x, area.y + 1, area.width, area.height - 2)
+    } else {
+        Rect::new(area.x, area.y + 1, area.width, area.height - 1)
+    };
 
     // If search query is active or frozen, display fuzzy search results + live preview!
     if tab.query_typing || tab.query_frozen || !tab.query.is_empty() {

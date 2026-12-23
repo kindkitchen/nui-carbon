@@ -1,14 +1,13 @@
-use crate::decoration::KeyMods;
 use crate::ipc::*;
-use crate::key_encode::WireKeyEvent;
+use crate::key_encode::TtyInputParser;
 use crate::paths::{
     find_lock_holder_pids, terminate_pids_gracefully, FileLock, ResolvedPaths,
 };
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, KeyboardEnhancementFlags, MouseButton,
-    MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::style::{Attribute, Colors, Print, ResetColor, SetAttribute, SetColors};
 use crossterm::terminal::{
@@ -16,9 +15,12 @@ use crossterm::terminal::{
 };
 use crossterm::{execute, queue};
 use ratatui::style::{Color, Modifier};
-use std::fs::{self, OpenOptions};
+use std::ffi::CStr;
+use std::fs::{self, File, OpenOptions};
+use std::path::PathBuf;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -76,7 +78,6 @@ pub fn ensure_coordinator_started(paths: &ResolvedPaths) -> Result<UnixStream, S
         return Ok(s);
     }
 
-    // Check if an older or socketless coordinator process still holds the catalog lock file.
     let lock_path = paths.catalog_lock_path();
     if lock_path.exists()
         && FileLock::try_acquire_exclusive(&lock_path)
@@ -84,7 +85,6 @@ pub fn ensure_coordinator_started(paths: &ResolvedPaths) -> Result<UnixStream, S
             .flatten()
             .is_none()
     {
-        // Give a healthy starting server 250ms to bind its socket first.
         let wait_start = Instant::now();
         while wait_start.elapsed() < Duration::from_millis(250) {
             if let Some(s) = try_connect_raw(paths) {
@@ -92,7 +92,6 @@ pub fn ensure_coordinator_started(paths: &ResolvedPaths) -> Result<UnixStream, S
             }
             thread::sleep(Duration::from_millis(25));
         }
-        // Socket is still absent while lock is held -> recover stale socketless lock holder.
         let stale_pids = find_lock_holder_pids(&lock_path);
         terminate_pids_gracefully(&stale_pids, Duration::from_millis(1500));
     }
@@ -150,18 +149,152 @@ pub fn ensure_coordinator_started(paths: &ResolvedPaths) -> Result<UnixStream, S
     ))
 }
 
+struct TtyHandle {
+    fd: RawFd,
+    _owned_file: Option<File>,
+    saved_termios: Option<libc::termios>,
+}
+
+impl TtyHandle {
+    fn open() -> io::Result<Self> {
+        // IMPORTANT (macOS Darwin kernel): NEVER pass `/dev/tty` to `poll(2)` or `kqueue(2)`
+        // when `STDIN_FILENO` or `ttyname(STDOUT_FILENO)` (`/dev/ttysXXX`) is available!
+        // On macOS XNU, the cloning `/dev/tty` device returns POLLNVAL to `poll(2)` and EINVAL to `kqueue(2)`,
+        // whereas the underlying `STDIN_FILENO` / `/dev/ttysXXX` vnode supports `poll(2)` natively!
+        let (fd, owned) = if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+            (libc::STDIN_FILENO, None)
+        } else if let Some(real_tty_path) = resolve_real_tty_path() {
+            let f = OpenOptions::new().read(true).write(true).open(real_tty_path)?;
+            let raw = f.as_raw_fd();
+            (raw, Some(f))
+        } else {
+            let f = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+            let raw = f.as_raw_fd();
+            (raw, Some(f))
+        };
+
+        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+        let saved_termios = if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+            let mut raw = orig;
+            unsafe {
+                libc::cfmakeraw(&mut raw);
+            }
+            raw.c_cc[libc::VMIN] = 1;
+            raw.c_cc[libc::VTIME] = 0;
+            if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Some(orig)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            fd,
+            _owned_file: owned,
+            saved_termios,
+        })
+    }
+
+    fn has_pollin(&self) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    fn read_available(&self, out: &mut Vec<u8>) -> bool {
+        let mut chunk = [0u8; 4096];
+        let mut any = false;
+        while self.has_pollin() {
+            let n = unsafe { libc::read(self.fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            if n > 0 {
+                any = true;
+                out.extend_from_slice(&chunk[..n as usize]);
+            } else if n == 0 {
+                break;
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        any
+    }
+}
+
 struct TerminalModeGuard {
     kitty_pushed: bool,
     in_alternate: bool,
     mouse_captured: bool,
 }
 
+impl Drop for TtyHandle {
+    fn drop(&mut self) {
+        if let Some(ref orig) = self.saved_termios {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, orig);
+            }
+        }
+    }
+}
+
+fn resolve_real_tty_path() -> Option<PathBuf> {
+    for candidate_fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if unsafe { libc::isatty(candidate_fd) } == 1 {
+            let ptr = unsafe { libc::ttyname(candidate_fd) };
+            if !ptr.is_null() {
+                let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                if !s.is_empty() && s != "/dev/tty" {
+                    return Some(PathBuf::from(s));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl TerminalModeGuard {
-    fn enter() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        let kitty_supported = probe_kitty_keyboard_fast();
+    fn enter(tty: &TtyHandle, parser: &mut TtyInputParser) -> io::Result<(Self, Vec<ClientEvent>)> {
         let mut stdout = io::stdout();
         let _ = execute!(stdout, EnableBracketedPaste, EnableFocusChange);
+
+        // Probe Kitty keyboard support (`CSI ? u`), foreground/background (`OSC 10/11`),
+        // color-scheme (`CSI ? 996 n`), terminated by `DA1` (`CSI c`) so replies arrive in FIFO order
+        // and are consumed cleanly BEFORE the main event loop starts!
+        let _ = stdout.write_all(b"\x1b[?u\x1b]10;?\x07\x1b]11;?\x07\x1b[?996n\x1b[c");
+        let _ = stdout.flush();
+
+        let mut initial_events = Vec::new();
+        let probe_deadline = Instant::now() + Duration::from_millis(45);
+        let mut raw_in = Vec::new();
+        while !parser.da1_received && Instant::now() < probe_deadline {
+            let rem_ms = probe_deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(45) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: tty.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, rem_ms.max(1)) };
+            if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                raw_in.clear();
+                if tty.read_available(&mut raw_in) {
+                    initial_events.extend(parser.feed_bytes(&raw_in));
+                }
+            } else if rc == 0 {
+                break;
+            }
+        }
+
+        let kitty_supported = parser.kitty_supported || env_hints_kitty_keyboard();
         let mut kitty_pushed = false;
         if kitty_supported
             && execute!(
@@ -176,15 +309,18 @@ impl TerminalModeGuard {
         {
             kitty_pushed = true;
         } else {
-            // Fallback: negotiate xterm `modifyOtherKeys` level 2!
             let _ = stdout.write_all(b"\x1b[>4;2m");
             let _ = stdout.flush();
         }
-        Ok(Self {
-            kitty_pushed,
-            in_alternate: false,
-            mouse_captured: false,
-        })
+
+        Ok((
+            Self {
+                kitty_pushed,
+                in_alternate: false,
+                mouse_captured: false,
+            },
+            initial_events,
+        ))
     }
 
     fn set_screen_mode(
@@ -215,11 +351,10 @@ impl TerminalModeGuard {
 
         if !self.in_alternate {
             if clear_history {
-                // Respect `CSI 3 J` history clear on outer terminal's main screen!
                 out.write_all(b"\x1b[3J")?;
             }
             if !scrollback_lines.is_empty() {
-                let (_, rows) = terminal::size().unwrap_or((80, 24));
+                let (_, rows) = query_tty_size().unwrap_or((80, 24));
                 queue!(out, MoveTo(0, rows.saturating_sub(1)), ResetColor)?;
                 for line in scrollback_lines {
                     out.write_all(b"\r\n")?;
@@ -254,7 +389,6 @@ impl Drop for TerminalModeGuard {
             Show
         );
         let _ = stdout.flush();
-        let _ = terminal::disable_raw_mode();
     }
 }
 
@@ -265,9 +399,11 @@ pub fn run_thin_attach_client(
     let mut stream = ensure_coordinator_started(paths)?;
     install_sigwinch_handler();
 
-    let mut guard = TerminalModeGuard::enter()
+    let tty = TtyHandle::open().map_err(|e| format!("failed opening controlling terminal: {e}"))?;
+    let mut parser = TtyInputParser::new();
+    let (mut guard, initial_events) = TerminalModeGuard::enter(&tty, &mut parser)
         .map_err(|e| format!("failed entering raw terminal mode: {e}"))?;
-    let (cols, rows) = terminal::size().unwrap_or((80, 24));
+    let (cols, rows) = query_tty_size().unwrap_or((80, 24));
 
     write_frame_blocking(
         &mut stream,
@@ -303,6 +439,9 @@ pub fn run_thin_attach_client(
             modify_other_keys: !guard.kitty_pushed,
         }),
     );
+    for ev in initial_events {
+        let _ = write_frame_blocking(&mut stream, &Request::Input(ev));
+    }
 
     stream
         .set_nonblocking(true)
@@ -310,39 +449,42 @@ pub fn run_thin_attach_client(
 
     let mut writer_out = BufWriter::with_capacity(64 * 1024, io::stdout());
     let mut read_buf = Vec::with_capacity(64 * 1024);
+    let mut tty_bytes = Vec::with_capacity(1024);
     let mut tmp = [0u8; 32 * 1024];
+    let mut pending_esc_since: Option<Instant> = None;
 
     loop {
         // 1. Check SIGWINCH resize
         if SIGWINCH_FLAG.swap(false, Ordering::SeqCst) {
-            if let Ok((nc, nr)) = terminal::size() {
-                stream.set_nonblocking(false).ok();
-                let _ = write_frame_blocking(
-                    &mut stream,
-                    &Request::Input(ClientEvent::Resize { cols: nc, rows: nr }),
-                );
-                stream.set_nonblocking(true).ok();
+            if let Some((nc, nr)) = query_tty_size() {
+                send_client_event(&mut stream, ClientEvent::Resize { cols: nc, rows: nr });
             }
         }
 
-        // 2. Drain outer terminal crossterm events
-        while event::poll(Duration::from_millis(0)).unwrap_or(false) {
-            if let Ok(ev) = event::read() {
-                if let Some(cev) = translate_crossterm_event(ev) {
-                    stream.set_nonblocking(false).ok();
-                    let _ = write_frame_blocking(&mut stream, &Request::Input(cev));
-                    stream.set_nonblocking(true).ok();
+        // 2. Drain any ready TTY bytes right away
+        tty_bytes.clear();
+        if tty.read_available(&mut tty_bytes) {
+            for cev in parser.feed_bytes(&tty_bytes) {
+                send_client_event(&mut stream, cev);
+            }
+        }
+        if parser.has_pending_esc() {
+            let since = *pending_esc_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= Duration::from_millis(25) {
+                pending_esc_since = None;
+                for cev in parser.flush_pending_esc() {
+                    send_client_event(&mut stream, cev);
                 }
             }
+        } else {
+            pending_esc_since = None;
         }
 
         // 3. Drain non-blocking IPC responses from server
-        let mut got_server_bytes = false;
         loop {
             match io::Read::read(&mut stream, &mut tmp) {
                 Ok(0) => return Ok(()),
                 Ok(n) => {
-                    got_server_bytes = true;
                     read_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -398,49 +540,50 @@ pub fn run_thin_attach_client(
             }
         }
 
-        if !got_server_bytes {
-            thread::sleep(Duration::from_millis(4));
+        // 4. Unified `poll(2)` wait on BOTH controlling TTY fd and IPC socket fd!
+        let timeout_ms: libc::c_int = if let Some(since) = pending_esc_since {
+            Duration::from_millis(25)
+                .saturating_sub(since.elapsed())
+                .as_millis()
+                .max(1) as libc::c_int
+        } else {
+            50
+        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: tty.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stream.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+                revents: 0,
+            },
+        ];
+        unsafe {
+            let _ = libc::poll(pfds.as_mut_ptr(), 2, timeout_ms);
         }
     }
 }
 
-fn translate_crossterm_event(ev: Event) -> Option<ClientEvent> {
-    match ev {
-        Event::Key(kev) => WireKeyEvent::from_crossterm(kev).map(ClientEvent::Key),
-        Event::Paste(text) => Some(ClientEvent::Paste(text)),
-        Event::FocusGained => Some(ClientEvent::FocusGained),
-        Event::FocusLost => Some(ClientEvent::FocusLost),
-        Event::Resize(cols, rows) => Some(ClientEvent::Resize { cols, rows }),
-        Event::Mouse(mev) => {
-            let mods = KeyMods {
-                ctrl: mev.modifiers.contains(event::KeyModifiers::CONTROL),
-                alt: mev.modifiers.contains(event::KeyModifiers::ALT),
-                super_key: mev.modifiers.contains(event::KeyModifiers::SUPER)
-                    || mev.modifiers.contains(event::KeyModifiers::META),
-                shift: mev.modifiers.contains(event::KeyModifiers::SHIFT),
-            };
-            let map_btn = |b: MouseButton| match b {
-                MouseButton::Left => WireMouseButton::Left,
-                MouseButton::Right => WireMouseButton::Right,
-                MouseButton::Middle => WireMouseButton::Middle,
-            };
-            let kind = match mev.kind {
-                MouseEventKind::Down(b) => WireMouseKind::Down(map_btn(b)),
-                MouseEventKind::Drag(b) => WireMouseKind::Drag(map_btn(b)),
-                MouseEventKind::Up(b) => WireMouseKind::Up(map_btn(b)),
-                MouseEventKind::Moved => WireMouseKind::Moved,
-                MouseEventKind::ScrollUp => WireMouseKind::ScrollUp,
-                MouseEventKind::ScrollDown => WireMouseKind::ScrollDown,
-                _ => return None,
-            };
-            Some(ClientEvent::Mouse(WireMouseEvent {
-                kind,
-                col: mev.column,
-                row: mev.row,
-                mods,
-            }))
+fn send_client_event(stream: &mut UnixStream, ev: ClientEvent) {
+    let _ = stream.set_nonblocking(false);
+    let _ = write_frame_blocking(stream, &Request::Input(ev));
+    let _ = stream.set_nonblocking(true);
+}
+
+fn query_tty_size() -> Option<(u16, u16)> {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    for fd in [libc::STDOUT_FILENO, libc::STDIN_FILENO] {
+        if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
+            && ws.ws_col > 0
+            && ws.ws_row > 0
+        {
+            return Some((ws.ws_col, ws.ws_row));
         }
     }
+    terminal::size().ok()
 }
 
 fn apply_frame_diff(
@@ -464,7 +607,6 @@ fn apply_frame_diff(
 
     for cell in cells {
         if cell.sym.is_empty() {
-            // Wide character trailing continuation cell — already covered by preceding wide glyph.
             continue;
         }
         queue!(out, MoveTo(cell.x, cell.y))?;
@@ -549,7 +691,7 @@ fn ratatui_to_crossterm_color(c: Color) -> Option<crossterm::style::Color> {
     }
 }
 
-fn probe_kitty_keyboard_fast() -> bool {
+fn env_hints_kitty_keyboard() -> bool {
     if std::env::var_os("KITTY_WINDOW_ID").is_some()
         || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some()
         || std::env::var_os("WEZTERM_PANE").is_some()
@@ -558,7 +700,10 @@ fn probe_kitty_keyboard_fast() -> bool {
     }
     if let Ok(tp) = std::env::var("TERM_PROGRAM") {
         let low = tp.to_ascii_lowercase();
-        if matches!(low.as_str(), "kitty" | "ghostty" | "wezterm" | "foot" | "rio" | "alacritty") {
+        if matches!(
+            low.as_str(),
+            "kitty" | "ghostty" | "wezterm" | "foot" | "rio" | "alacritty"
+        ) {
             return true;
         }
     }
@@ -566,7 +711,6 @@ fn probe_kitty_keyboard_fast() -> bool {
 }
 
 fn detect_env_dark_mode() -> Option<bool> {
-    // Standard COLORFGBG heuristic (`fg;bg`, e.g. `15;0` dark vs `0;15` light)
     let val = std::env::var("COLORFGBG").ok()?;
     let bg = val.rsplit(';').next()?.parse::<u8>().ok()?;
     Some(bg < 7 || bg == 8)

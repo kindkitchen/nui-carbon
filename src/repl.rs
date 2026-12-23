@@ -1,4 +1,7 @@
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crate::decoration::KeyBase;
+use crate::ipc::ClientEvent;
+use crate::key_encode::{TtyInputParser, WireKeyEvent, WireKeyKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -317,7 +320,9 @@ pub fn run_interactive_repl() -> Result<Option<BuiltReplCommand>, String> {
         Terminal::new(backend).map_err(|e| format!("ratatui Terminal init failed: {e}"))?;
 
     let mut state = ReplState::default();
-    let result = loop {
+    let mut parser = TtyInputParser::new();
+    let mut raw_buf = [0u8; 256];
+    let result = 'repl_loop: loop {
         terminal
             .draw(|f| {
                 let chunks = Layout::default()
@@ -391,12 +396,40 @@ pub fn run_interactive_repl() -> Result<Option<BuiltReplCommand>, String> {
             })
             .map_err(|e| format!("repl draw failed: {e}"))?;
 
-        let ev = event::read().map_err(|e| format!("repl read failed: {e}"))?;
-        if let Event::Key(kev) = ev {
-            match state.handle_key(kev) {
-                ReplStepOutcome::Continue => {}
-                ReplStepOutcome::Quit => break Ok(None),
-                ReplStepOutcome::Execute(cmd) => break Ok(Some(cmd)),
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = if parser.has_pending_esc() { 25 } else { 250 };
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        let events = if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    raw_buf.as_mut_ptr().cast(),
+                    raw_buf.len(),
+                )
+            };
+            if n <= 0 {
+                break 'repl_loop Ok(None);
+            }
+            parser.feed_bytes(&raw_buf[..n as usize])
+        } else if rc == 0 && parser.has_pending_esc() {
+            parser.flush_pending_esc()
+        } else {
+            Vec::new()
+        };
+
+        for cev in events {
+            if let ClientEvent::Key(wkev) = cev {
+                if let Some(kev) = wire_key_to_crossterm(&wkev) {
+                    match state.handle_key(kev) {
+                        ReplStepOutcome::Continue => {}
+                        ReplStepOutcome::Quit => break 'repl_loop Ok(None),
+                        ReplStepOutcome::Execute(cmd) => break 'repl_loop Ok(Some(cmd)),
+                    }
+                }
             }
         }
     };
@@ -405,4 +438,40 @@ pub fn run_interactive_repl() -> Result<Option<BuiltReplCommand>, String> {
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
     result
+}
+
+fn wire_key_to_crossterm(w: &WireKeyEvent) -> Option<KeyEvent> {
+    if w.kind == WireKeyKind::Release {
+        return None;
+    }
+    let mut mods = KeyModifiers::empty();
+    if w.chord.mods.ctrl {
+        mods |= KeyModifiers::CONTROL;
+    }
+    if w.chord.mods.alt {
+        mods |= KeyModifiers::ALT;
+    }
+    if w.chord.mods.shift {
+        mods |= KeyModifiers::SHIFT;
+    }
+    let code = match w.chord.key {
+        KeyBase::Esc => KeyCode::Esc,
+        KeyBase::Enter => KeyCode::Enter,
+        KeyBase::Backspace => KeyCode::Backspace,
+        KeyBase::Up => KeyCode::Up,
+        KeyBase::Down => KeyCode::Down,
+        KeyBase::Left => KeyCode::Left,
+        KeyBase::Right => KeyCode::Right,
+        KeyBase::Space => KeyCode::Char(' '),
+        KeyBase::Char(c) => {
+            let actual = if w.chord.mods.shift && c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            };
+            KeyCode::Char(actual)
+        }
+        _ => return None,
+    };
+    Some(KeyEvent::new(code, mods))
 }

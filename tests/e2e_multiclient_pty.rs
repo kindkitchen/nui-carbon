@@ -432,3 +432,80 @@ fn real_pty_e2e_recovers_from_stale_zero_byte_lock_holder() {
         .output();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn real_pty_e2e_default_keys_osc_replies_help_esc_ctrl_alt_i_and_exit_restart() {
+    let dir = temp_e2e_dir("hotfix");
+    let state_file = dir.join("global-state.kdl");
+    let cfg_dir = dir.join("cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // Use 100% default keybindings (NO custom config overrides!)
+    let mut client = PtyClientHarness::spawn_attach(&state_file, &cfg_dir, "live", 96, 28);
+    // Simulate a real outer terminal immediately replying to OSC 10/11, CSI ?996n, and DA1!
+    client.send(b"\x1b]10;rgb:dddd/dddd/dddd\x07\x1b]11;rgb:1111/1111/1111\x07\x1b[?997;1n\x1b[?62;c");
+    thread::sleep(Duration::from_millis(300));
+
+    // 1. Verify shell input works right away and NO garbage OSC characters leaked!
+    client.send(b"echo CLEAN_START_99\r");
+    assert!(
+        client.wait_for_text("CLEAN_START_99", Duration::from_secs(6)),
+        "expected clean shell start:\n{}",
+        client.screen_text()
+    );
+    assert!(!client.screen_text().contains("dddd/dddd"));
+
+    // 2. Press default `Ctrl+Alt+Backspace` (`\x1b\x7f`) -> enters Normal mode with hint bar!
+    client.send(b"\x1b\x7f");
+    assert!(
+        client.wait_for_text("NORMAL", Duration::from_secs(6)),
+        "expected NORMAL mode status bar:\n{}",
+        client.screen_text()
+    );
+
+    // 3. Press `?` -> opens Shortcut Help!
+    client.send(b"?");
+    assert!(
+        client.wait_for_text("Shortcut Help", Duration::from_secs(6)),
+        "expected Shortcut Help popup on '?':\n{}",
+        client.screen_text()
+    );
+
+    // 4. Press `Esc` -> closes Shortcut Help!
+    client.send(b"\x1b");
+    thread::sleep(Duration::from_millis(120));
+    assert!(!client.screen_text().contains("Shortcut Help"));
+
+    // 5. Press default `Ctrl+Alt+I` (`\x1b\t`) -> returns to Insert mode and types into shell!
+    client.send(b"\x1b\t");
+    thread::sleep(Duration::from_millis(100));
+    client.send(b"echo BACK_IN_INSERT_77\r");
+    assert!(
+        client.wait_for_text("BACK_IN_INSERT_77", Duration::from_secs(6)),
+        "expected Ctrl+Alt+I to return to Insert mode:\n{}",
+        client.screen_text()
+    );
+
+    // 6. Type `exit` -> opens navigation with friendly hint footer; pressing `Enter` restarts shell!
+    client.send(b"exit\r");
+    assert!(
+        client.wait_for_text("Enter: open/restart", Duration::from_secs(6)),
+        "expected navigation with hint footer after shell exit:\n{}",
+        client.screen_text()
+    );
+    client.send(b"\r");
+    thread::sleep(Duration::from_millis(250));
+    client.send(b"echo RESTARTED_SHELL_55\r");
+    assert!(
+        client.wait_for_text("RESTARTED_SHELL_55", Duration::from_secs(6)),
+        "expected Enter in navigation to restart exited shell:\n{}",
+        client.screen_text()
+    );
+
+    let _ = Command::new(nui_bin())
+        .arg("--state")
+        .arg(&state_file)
+        .args(["kill", "--apply"])
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+}
