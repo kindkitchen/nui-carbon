@@ -8,8 +8,9 @@ use crate::kdl_state::{parse_catalog_kdl, parse_session_kdl};
 use crate::lua_plugin::LuaPluginEngine;
 use crate::model::TerminalStatus;
 use crate::paths::{
-    absolutize, atomic_write_0600, history_dir_for, is_protected_directory, managed_binary_path,
-    managed_cargo_root, non_empty_env, safe_wipe_path, FileLock, ResolvedPaths, WipeOutcome,
+    absolutize, atomic_write_0600, find_lock_holder_pids, history_dir_for, is_protected_directory,
+    managed_binary_path, managed_cargo_root, non_empty_env, safe_wipe_path,
+    terminate_pids_gracefully, FileLock, ResolvedPaths, WipeOutcome,
 };
 use crate::repl::{run_interactive_repl, BuiltReplCommand};
 use crate::server::Coordinator;
@@ -531,23 +532,17 @@ fn cmd_kill(paths: &ResolvedPaths, apply: bool) -> Result<(), String> {
         return Ok(());
     }
 
-    let pid_opt = fs::read_to_string(&lock_path)
-        .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok());
+    let pids = find_lock_holder_pids(&lock_path);
     if !apply {
         println!(
-            "observe only (add --apply to stop): coordinator lock held for '{}' (pid={:?})",
+            "observe only (add --apply to stop): coordinator lock held for '{}' (pids={:?})",
             paths.global_state.display(),
-            pid_opt
+            pids
         );
         return Ok(());
     }
 
-    if let Some(pid) = pid_opt {
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGTERM);
-        }
-    }
+    terminate_pids_gracefully(&pids, Duration::from_millis(1500));
     wait_for_server_stop(paths, Duration::from_secs(3));
     let _ = fs::remove_file(paths.socket_path());
     println!("stopped coordinator for '{}'", paths.global_state.display());

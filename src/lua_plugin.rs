@@ -165,7 +165,10 @@ impl LuaPluginEngine {
                     KeyScope::Navigate => {
                         seen_nav_keys.insert(ch.clone(), act.as_kdl_name().to_string());
                     }
-                    KeyScope::SplitPrefix => {}
+                    KeyScope::NavigateRestart
+                    | KeyScope::DrawerRowSwitch
+                    | KeyScope::SplitPrefix
+                    | KeyScope::Vimcp => {}
                 }
             }
         }

@@ -351,3 +351,170 @@ return {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn real_existing_user_kdl_state_and_decoration_history_compat() {
+    let dir = temp_test_dir("user-compat");
+
+    let user_global_kdl = r#"
+// nui-carbon global state: session catalog and live client presence.
+catalog version=1 {
+    activities {
+        activity GitStatus builtin=git-status
+        activity Notification builtin=notification
+        activity PiLastSession builtin=pi-last-session-by-pane {
+            command pi
+        }
+        activity Vimcp builtin=vimcp
+        activity Welcome builtin=welcome
+        on notice {
+            run Notification
+        }
+        on pane-created {
+            run Welcome
+            run GitStatus
+        }
+        on pi-session {
+            run PiLastSession
+        }
+        on vimcp {
+            run Vimcp
+        }
+        on vimcp-block {
+            run Vimcp
+        }
+        on vimcp-terminal {
+            run Vimcp
+        }
+    }
+    containers {
+        container top edge=top height=50 shows=navigation
+        container bottom edge=bottom height=35 shows=visits
+        container left edge=left width=35 shows=notifications
+        container right edge=right width=35 shows=ls-all
+    }
+    session 1
+}
+"#;
+    let parsed_cat = parse_catalog_kdl(user_global_kdl).expect("parse existing global-state.kdl");
+    assert_eq!(parsed_cat.catalog.sessions, vec!["1".to_string()]);
+    assert!(parsed_cat.catalog.activities.has_git_status_enabled());
+
+    let user_session_kdl = r#"
+session main id=1 sequence=10 {
+    containers {
+        container bottom {
+            global {
+                tab terminal-1 terminal=3
+            }
+            local 2 {
+                tab terminal-1 terminal=4
+            }
+        }
+        container top {
+            global {
+                tab terminal-1 terminal=9
+            }
+            local 2 {
+                tab terminal-1 terminal=10
+            }
+        }
+    }
+    terminal 1 command="/bin/sh" cwd="/tmp" status=exited exit=0 program=nu title="~/nui"
+    terminal 3 command="/bin/sh" cwd="/" pid=97297 program=nu title="/"
+    terminal 4 command="/bin/sh" cwd="/tmp" pid=97298 program=nu title="~/nui"
+    terminal 9 command="/bin/sh" cwd="/" pid=97315 program=nu title="/"
+    terminal 10 command="/bin/sh" cwd="/tmp" pid=97316 program=nu title="~/nui"
+    workspace {
+        window uid=1 {
+            pane terminal=1 uid=2
+        }
+    }
+}
+"#;
+    let parsed_sess = parse_session_kdl(user_session_kdl, &parsed_cat.catalog.containers)
+        .expect("parse existing sessions/1/state.kdl");
+    assert_eq!(parsed_sess.id, "1");
+    assert_eq!(parsed_sess.name, "main");
+    assert_eq!(parsed_sess.workspaces[0].windows[0].panes[0].uid, 2);
+
+    let user_history_dec = r#"
+editor "vi"
+keys {
+    edit-config ctrl-alt-,
+    global-search "ctrl-alt-/"
+    direct-nav ctrl-alt-t
+    direct-files ctrl-alt-f
+    direct-ls-all "ctrl-alt-\\"
+    direct-visits ctrl-alt-b
+    panel ctrl-alt-super-space
+    container:left ctrl-alt-h
+    container:bottom ctrl-alt-j
+    container:top ctrl-alt-k
+    container:right ctrl-alt-l
+    left h left
+    right l right
+    next j down
+    previous k up
+    previous-tab "["
+    next-tab "]"
+    nav-new-tab t
+    nav-close-tab T
+    nav-previous-tab "{" alt-left
+    nav-next-tab "}" alt-right
+    next-row tab
+    previous-row backtab
+    insert ctrl-alt-i
+    normal ctrl-alt-backspace
+    send-escape alt-esc
+    help ?
+    split ctrl-alt-p
+    split-fullscreen ctrl-alt-enter
+    split-detach ctrl-alt-m
+    split-merge m
+    add a
+    rename r
+    remove x
+    stop s
+    search "/"
+    enter enter
+    back esc
+    detach q
+    quit Q
+    restart enter
+    scroll-up ctrl-alt-pageup
+    scroll-down ctrl-alt-pagedown
+    workspace home ctrl-a ctrl-alt-left
+    pane end ctrl-e ctrl-alt-right
+    visits
+    raise K
+    lower J
+    select space
+    cut d
+    copy y
+    paste p
+    paste-before P
+    vimcp ctrl-alt-v
+    vimcp-block ctrl-alt-shift-v
+    vimcp-terminal ctrl-alt-super-v
+    select-text v ctrl-alt-d
+    select-block V ctrl-alt-v ctrl-alt-shift-v
+    copy-text y
+}
+native-columns 2 3 4 5 10
+mouse selection
+gestures double-escape-ms=300 hold-escape-ms=600
+commands {
+    panel t
+}
+theme accent=blue active=green muted=darkgray notice=yellow error=red
+icons nerd
+"#;
+    let dec_path = dir.join("decoration.kdl");
+    let layer = parse_decoration_layer(user_history_dec, DecorationLayerKind::Global, &dec_path)
+        .expect("parse existing 00000001.kdl decoration snapshot");
+    let mut eff = EffectiveDecoration::default();
+    eff.apply_layer(&layer).expect("apply existing decoration layer");
+
+    let _ = fs::remove_dir_all(&dir);
+}

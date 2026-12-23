@@ -78,7 +78,7 @@ impl LivePtyProcess {
         if is_nushell && !has_nu_exec {
             cmd.arg("-e");
             cmd.arg(
-                "if ('NUI_CARBON_SESSION_BIN' in $env) { $env.PATH = ($env.PATH | where $it != $env.NUI_CARBON_SESSION_BIN | prepend $env.NUI_CARBON_SESSION_BIN) }",
+                "if ('NUI_CARBON_SESSION_BIN' in $env) { $env.PATH = ($env.PATH | split row (char esep) | flatten | where $it != $env.NUI_CARBON_SESSION_BIN | prepend $env.NUI_CARBON_SESSION_BIN) }",
             );
         }
 

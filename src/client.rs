@@ -1,7 +1,9 @@
 use crate::decoration::KeyMods;
 use crate::ipc::*;
 use crate::key_encode::WireKeyEvent;
-use crate::paths::ResolvedPaths;
+use crate::paths::{
+    find_lock_holder_pids, terminate_pids_gracefully, FileLock, ResolvedPaths,
+};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -72,6 +74,27 @@ pub fn send_control_request(paths: &ResolvedPaths, req: &Request) -> Result<Resp
 pub fn ensure_coordinator_started(paths: &ResolvedPaths) -> Result<UnixStream, String> {
     if let Some(s) = try_connect_raw(paths) {
         return Ok(s);
+    }
+
+    // Check if an older or socketless coordinator process still holds the catalog lock file.
+    let lock_path = paths.catalog_lock_path();
+    if lock_path.exists()
+        && FileLock::try_acquire_exclusive(&lock_path)
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        // Give a healthy starting server 250ms to bind its socket first.
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(250) {
+            if let Some(s) = try_connect_raw(paths) {
+                return Ok(s);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Socket is still absent while lock is held -> recover stale socketless lock holder.
+        let stale_pids = find_lock_holder_pids(&lock_path);
+        terminate_pids_gracefully(&stale_pids, Duration::from_millis(1500));
     }
 
     let log_path = paths.server_log_path();

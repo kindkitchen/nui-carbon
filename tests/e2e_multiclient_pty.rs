@@ -381,3 +381,54 @@ keys {
         .output();
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn real_pty_e2e_recovers_from_stale_zero_byte_lock_holder() {
+    let dir = temp_e2e_dir("stale-lock");
+    let state_file = dir.join("global-state.kdl");
+    let lock_file = PathBuf::from(format!("{}.lock", state_file.display()));
+    let cfg_dir = dir.join("cfg");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // Fork a dummy background child holding an exclusive flock on a 0-byte `.lock` file
+    // with NO `.sock` file (exact reproduction of a stale pre-upgrade daemon!).
+    let lock_f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&lock_file)
+        .unwrap();
+    let holder_pid = unsafe { libc::fork() };
+    assert!(holder_pid >= 0, "fork failed");
+    if holder_pid == 0 {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(lock_f.as_raw_fd(), libc::LOCK_EX);
+            let _ = libc::sleep(30);
+            libc::_exit(0);
+        }
+    }
+    drop(lock_f);
+    thread::sleep(Duration::from_millis(150));
+
+    // Attaching MUST detect the dead-socket lock holder, terminate it, start the real coordinator, and attach!
+    let mut client = PtyClientHarness::spawn_attach(&state_file, &cfg_dir, "healed", 80, 24);
+    thread::sleep(Duration::from_millis(450));
+    client.send(b"echo SELF_HEALED_OK\r");
+    assert!(
+        client.wait_for_text("SELF_HEALED_OK", Duration::from_secs(6)),
+        "expected self-healing attach over stale lock holder, screen:\n{}",
+        client.screen_text()
+    );
+
+    unsafe {
+        let mut status: libc::c_int = 0;
+        let _ = libc::waitpid(holder_pid, &mut status, 0);
+    }
+    let _ = Command::new(nui_bin())
+        .arg("--state")
+        .arg(&state_file)
+        .args(["kill", "--apply"])
+        .output();
+    let _ = fs::remove_dir_all(&dir);
+}

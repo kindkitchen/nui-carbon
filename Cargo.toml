@@ -1,6 +1,6 @@
 [package]
 name = "nui-carbon"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.95"
 description = "A Unix terminal multiplexer derived from authoritative KDL state and layered decoration."
@@ -27,7 +27,7 @@ pkg-fmt = "tgz"
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
-kdl = "6"
+kdl = { version = "6", features = ["v1-fallback"] }
 libc = "0.2"
 mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
 nucleo-matcher = "0.3"

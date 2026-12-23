@@ -362,6 +362,96 @@ impl Drop for FileLock {
     }
 }
 
+/// Discovers live OS PIDs holding an exclusive lock on `lock_path` (via recorded PID or `lsof -t`).
+pub fn find_lock_holder_pids(lock_path: &Path) -> Vec<i32> {
+    let self_pid = std::process::id() as i32;
+    let mut pids = Vec::new();
+
+    if let Ok(txt) = fs::read_to_string(lock_path) {
+        if let Ok(pid) = txt.trim().parse::<i32>() {
+            if pid > 1 && pid != self_pid && unsafe { libc::kill(pid, 0) } == 0 {
+                pids.push(pid);
+            }
+        }
+    }
+
+    if pids.is_empty() && lock_path.exists() {
+        if let Ok(out) = std::process::Command::new("lsof")
+            .arg("-t")
+            .arg(lock_path)
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Ok(pid) = line.trim().parse::<i32>() {
+                        if pid > 1 && pid != self_pid && !pids.contains(&pid) {
+                            pids.push(pid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if pids.is_empty() && lock_path.exists() {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(target_meta) = fs::metadata(lock_path) {
+            let target_ino = target_meta.ino();
+            let target_dev = target_meta.dev();
+            if let Ok(proc_entries) = fs::read_dir("/proc") {
+                for pe in proc_entries.flatten() {
+                    let Ok(pid) = pe.file_name().to_string_lossy().parse::<i32>() else {
+                        continue;
+                    };
+                    if pid <= 1 || pid == self_pid {
+                        continue;
+                    }
+                    if let Ok(fds) = fs::read_dir(pe.path().join("fd")) {
+                        for fd_ent in fds.flatten() {
+                            if let Ok(m) = fs::metadata(fd_ent.path()) {
+                                if m.ino() == target_ino && m.dev() == target_dev {
+                                    if !pids.contains(&pid) {
+                                        pids.push(pid);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pids
+}
+
+pub fn terminate_pids_gracefully(pids: &[i32], wait_limit: std::time::Duration) {
+    if pids.is_empty() {
+        return;
+    }
+    for &pid in pids {
+        unsafe {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let deadline = std::time::Instant::now() + wait_limit;
+    while std::time::Instant::now() < deadline {
+        if pids.iter().all(|&pid| unsafe { libc::kill(pid, 0) } != 0) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    for &pid in pids {
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            unsafe {
+                let _ = libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
 /// Atomically writes `bytes` to `target` with mode `0600` using a locked writer.
 pub fn atomic_write_0600(target: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = target

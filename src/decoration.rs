@@ -254,6 +254,7 @@ pub enum ActionId {
     SplitPrefix,
     Fullscreen,
     DetachPane,
+    Panel,
     Container(Edge),
     NavNative,
     NavFs,
@@ -275,7 +276,20 @@ pub enum ActionId {
     SplitRename,
     SplitClose,
     SplitYankPi,
-    // Navigation sub-actions
+    // Navigation & drawer sub-actions
+    NavLeft,
+    NavRight,
+    NavDown,
+    NavUp,
+    NavBack,
+    NavRestart,
+    DrawerNextRow,
+    DrawerPrevRow,
+    JumpWorkspace,
+    JumpPane,
+    JumpVisits,
+    ItemRaise,
+    ItemLower,
     NavTabNew,
     NavTabClose,
     NavTabPrev,
@@ -296,6 +310,10 @@ pub enum ActionId {
     NavSearch,
     DetachClient,
     QuitCatalog,
+    // Vimcp sub-actions
+    VimcpSelectLinear,
+    VimcpSelectBlock,
+    VimcpYank,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -303,7 +321,10 @@ pub enum KeyScope {
     Global,
     Normal,
     Navigate,
+    NavigateRestart,
+    DrawerRowSwitch,
     SplitPrefix,
+    Vimcp,
 }
 
 impl ActionId {
@@ -321,14 +342,15 @@ impl ActionId {
             "pass-through" | "passthrough" => Ok(ActionId::PassThrough),
             "help" => Ok(ActionId::Help),
             "config-editor" | "edit-config" => Ok(ActionId::ConfigEditor),
-            "split-prefix" | "pane-prefix" => Ok(ActionId::SplitPrefix),
-            "fullscreen" | "toggle-fullscreen" => Ok(ActionId::Fullscreen),
-            "detach-pane" => Ok(ActionId::DetachPane),
-            "panel" => Ok(ActionId::Container(Edge::Top)),
-            "nav-native" | "navigation" => Ok(ActionId::NavNative),
-            "nav-fs" | "file-tree" => Ok(ActionId::NavFs),
-            "nav-ls-all" | "ls-all" => Ok(ActionId::NavLsAll),
-            "nav-visits" | "visits" => Ok(ActionId::NavVisits),
+            "split-prefix" | "pane-prefix" | "split" => Ok(ActionId::SplitPrefix),
+            "fullscreen" | "toggle-fullscreen" | "split-fullscreen" => Ok(ActionId::Fullscreen),
+            "detach-pane" | "split-detach" => Ok(ActionId::DetachPane),
+            "panel" => Ok(ActionId::Panel),
+            "nav-native" | "navigation" | "direct-nav" => Ok(ActionId::NavNative),
+            "nav-fs" | "file-tree" | "direct-files" => Ok(ActionId::NavFs),
+            "nav-ls-all" | "ls-all" | "direct-ls-all" => Ok(ActionId::NavLsAll),
+            "nav-visits" | "direct-visits" => Ok(ActionId::NavVisits),
+            "visits" => Ok(ActionId::JumpVisits),
             "global-search" | "search-all" => Ok(ActionId::GlobalSearch),
             "vimcp" => Ok(ActionId::Vimcp),
             "vimcp-block" => Ok(ActionId::VimcpBlock),
@@ -344,26 +366,41 @@ impl ActionId {
             "split-rename" => Ok(ActionId::SplitRename),
             "split-close" => Ok(ActionId::SplitClose),
             "split-yank-pi" => Ok(ActionId::SplitYankPi),
-            "nav-tab-new" => Ok(ActionId::NavTabNew),
-            "nav-tab-close" => Ok(ActionId::NavTabClose),
-            "nav-tab-prev" => Ok(ActionId::NavTabPrev),
-            "nav-tab-next" => Ok(ActionId::NavTabNext),
-            "nav-repr-prev" => Ok(ActionId::NavReprPrev),
-            "nav-repr-next" => Ok(ActionId::NavReprNext),
-            "nav-add" => Ok(ActionId::NavAdd),
-            "nav-rename" => Ok(ActionId::NavRename),
-            "nav-remove" => Ok(ActionId::NavRemove),
-            "nav-stop" => Ok(ActionId::NavStop),
-            "nav-enter" => Ok(ActionId::NavEnter),
-            "nav-mark" => Ok(ActionId::NavMark),
-            "nav-cut" => Ok(ActionId::NavCut),
-            "nav-copy" => Ok(ActionId::NavCopy),
-            "nav-paste-after" => Ok(ActionId::NavPasteAfter),
-            "nav-paste-before" => Ok(ActionId::NavPasteBefore),
-            "nav-merge" => Ok(ActionId::NavMerge),
-            "nav-search" => Ok(ActionId::NavSearch),
+            "left" => Ok(ActionId::NavLeft),
+            "right" => Ok(ActionId::NavRight),
+            "next" => Ok(ActionId::NavDown),
+            "previous" => Ok(ActionId::NavUp),
+            "back" => Ok(ActionId::NavBack),
+            "restart" => Ok(ActionId::NavRestart),
+            "next-row" => Ok(ActionId::DrawerNextRow),
+            "previous-row" => Ok(ActionId::DrawerPrevRow),
+            "workspace" => Ok(ActionId::JumpWorkspace),
+            "pane" => Ok(ActionId::JumpPane),
+            "raise" => Ok(ActionId::ItemRaise),
+            "lower" => Ok(ActionId::ItemLower),
+            "nav-tab-new" | "nav-new-tab" => Ok(ActionId::NavTabNew),
+            "nav-tab-close" | "nav-close-tab" => Ok(ActionId::NavTabClose),
+            "nav-tab-prev" | "nav-previous-tab" => Ok(ActionId::NavTabPrev),
+            "nav-tab-next" | "nav-next-tab" => Ok(ActionId::NavTabNext),
+            "nav-repr-prev" | "previous-tab" => Ok(ActionId::NavReprPrev),
+            "nav-repr-next" | "next-tab" => Ok(ActionId::NavReprNext),
+            "nav-add" | "add" => Ok(ActionId::NavAdd),
+            "nav-rename" | "rename" => Ok(ActionId::NavRename),
+            "nav-remove" | "remove" => Ok(ActionId::NavRemove),
+            "nav-stop" | "stop" => Ok(ActionId::NavStop),
+            "nav-enter" | "enter" => Ok(ActionId::NavEnter),
+            "nav-mark" | "select" => Ok(ActionId::NavMark),
+            "nav-cut" | "cut" => Ok(ActionId::NavCut),
+            "nav-copy" | "copy" => Ok(ActionId::NavCopy),
+            "nav-paste-after" | "paste" => Ok(ActionId::NavPasteAfter),
+            "nav-paste-before" | "paste-before" => Ok(ActionId::NavPasteBefore),
+            "nav-merge" | "split-merge" => Ok(ActionId::NavMerge),
+            "nav-search" | "search" => Ok(ActionId::NavSearch),
             "detach" => Ok(ActionId::DetachClient),
             "quit" | "quit-catalog" => Ok(ActionId::QuitCatalog),
+            "select-text" => Ok(ActionId::VimcpSelectLinear),
+            "select-block" => Ok(ActionId::VimcpSelectBlock),
+            "copy-text" => Ok(ActionId::VimcpYank),
             _ => Err(format!("unknown key action '{raw}'")),
         }
     }
@@ -379,6 +416,7 @@ impl ActionId {
             ActionId::SplitPrefix => "split-prefix",
             ActionId::Fullscreen => "fullscreen",
             ActionId::DetachPane => "detach-pane",
+            ActionId::Panel => "panel",
             ActionId::Container(Edge::Top) => "container:top",
             ActionId::Container(Edge::Bottom) => "container:bottom",
             ActionId::Container(Edge::Left) => "container:left",
@@ -402,6 +440,19 @@ impl ActionId {
             ActionId::SplitRename => "split-rename",
             ActionId::SplitClose => "split-close",
             ActionId::SplitYankPi => "split-yank-pi",
+            ActionId::NavLeft => "left",
+            ActionId::NavRight => "right",
+            ActionId::NavDown => "next",
+            ActionId::NavUp => "previous",
+            ActionId::NavBack => "back",
+            ActionId::NavRestart => "restart",
+            ActionId::DrawerNextRow => "next-row",
+            ActionId::DrawerPrevRow => "previous-row",
+            ActionId::JumpWorkspace => "workspace",
+            ActionId::JumpPane => "pane",
+            ActionId::JumpVisits => "visits",
+            ActionId::ItemRaise => "raise",
+            ActionId::ItemLower => "lower",
             ActionId::NavTabNew => "nav-tab-new",
             ActionId::NavTabClose => "nav-tab-close",
             ActionId::NavTabPrev => "nav-tab-prev",
@@ -422,12 +473,20 @@ impl ActionId {
             ActionId::NavSearch => "nav-search",
             ActionId::DetachClient => "detach",
             ActionId::QuitCatalog => "quit-catalog",
+            ActionId::VimcpSelectLinear => "select-text",
+            ActionId::VimcpSelectBlock => "select-block",
+            ActionId::VimcpYank => "copy-text",
         }
     }
 
     pub fn scope(&self) -> KeyScope {
         match self {
             ActionId::Help => KeyScope::Normal,
+            ActionId::NavRestart => KeyScope::NavigateRestart,
+            ActionId::DrawerNextRow | ActionId::DrawerPrevRow => KeyScope::DrawerRowSwitch,
+            ActionId::VimcpSelectLinear
+            | ActionId::VimcpSelectBlock
+            | ActionId::VimcpYank => KeyScope::Vimcp,
             ActionId::SplitHorizontal
             | ActionId::SplitVertical
             | ActionId::SplitFocusLeft
@@ -437,7 +496,17 @@ impl ActionId {
             | ActionId::SplitRename
             | ActionId::SplitClose
             | ActionId::SplitYankPi => KeyScope::SplitPrefix,
-            ActionId::NavTabNew
+            ActionId::NavLeft
+            | ActionId::NavRight
+            | ActionId::NavDown
+            | ActionId::NavUp
+            | ActionId::NavBack
+            | ActionId::JumpWorkspace
+            | ActionId::JumpPane
+            | ActionId::JumpVisits
+            | ActionId::ItemRaise
+            | ActionId::ItemLower
+            | ActionId::NavTabNew
             | ActionId::NavTabClose
             | ActionId::NavTabPrev
             | ActionId::NavTabNext
@@ -472,6 +541,7 @@ impl ActionId {
             ActionId::SplitPrefix => "Enter split command prefix",
             ActionId::Fullscreen => "Toggle viewer-local pane fullscreen",
             ActionId::DetachPane => "Detach focused pane from split into standalone frame",
+            ActionId::Panel => "Toggle top navigation panel",
             ActionId::Container(Edge::Top) => "Toggle top drawer (navigation)",
             ActionId::Container(Edge::Bottom) => "Toggle bottom drawer (visits)",
             ActionId::Container(Edge::Left) => "Toggle left drawer (notifications)",
@@ -495,6 +565,19 @@ impl ActionId {
             ActionId::SplitRename => "Rename focused pane",
             ActionId::SplitClose => "Close focused pane",
             ActionId::SplitYankPi => "Copy saved Pi session UUID via OSC 52",
+            ActionId::NavLeft => "Move cursor left",
+            ActionId::NavRight => "Move cursor right",
+            ActionId::NavDown => "Move cursor down",
+            ActionId::NavUp => "Move cursor up",
+            ActionId::NavBack => "Close or cancel current overlay",
+            ActionId::NavRestart => "Restart stopped or exited terminal",
+            ActionId::DrawerNextRow => "Focus next drawer row",
+            ActionId::DrawerPrevRow => "Focus previous drawer row",
+            ActionId::JumpWorkspace => "Focus workspace column",
+            ActionId::JumpPane => "Focus pane column",
+            ActionId::JumpVisits => "Open visits",
+            ActionId::ItemRaise => "Move item earlier",
+            ActionId::ItemLower => "Move item later",
             ActionId::NavTabNew => "New navigation tab",
             ActionId::NavTabClose => "Close navigation tab",
             ActionId::NavTabPrev => "Previous navigation tab",
@@ -515,6 +598,9 @@ impl ActionId {
             ActionId::NavSearch => "Live fuzzy navigation search",
             ActionId::DetachClient => "Detach this viewer client",
             ActionId::QuitCatalog => "Stop the entire catalog and all sessions",
+            ActionId::VimcpSelectLinear => "Select linear text in Vimcp",
+            ActionId::VimcpSelectBlock => "Select rectangular block in Vimcp",
+            ActionId::VimcpYank => "Copy Vimcp selection via OSC 52",
         }
     }
 }
@@ -726,7 +812,7 @@ pub struct EffectiveDecoration {
 impl Default for EffectiveDecoration {
     fn default() -> Self {
         let mut commands = BTreeMap::new();
-        commands.insert(ActionId::Container(Edge::Top), vec!["t".to_string()]);
+        commands.insert(ActionId::Panel, vec!["t".to_string()]);
         Self {
             editor: EditorConfig::default(),
             keys: default_keybindings(),
@@ -756,10 +842,8 @@ pub fn default_keybindings() -> BTreeMap<ActionId, Vec<KeyChord>> {
     m.insert(ActionId::SplitPrefix, parse_vec(&["ctrl-alt-p"]));
     m.insert(ActionId::Fullscreen, parse_vec(&["ctrl-alt-enter"]));
     m.insert(ActionId::DetachPane, parse_vec(&["ctrl-alt-m"]));
-    m.insert(
-        ActionId::Container(Edge::Top),
-        parse_vec(&["ctrl-alt-k", "ctrl-alt-super-space"]),
-    );
+    m.insert(ActionId::Panel, parse_vec(&["ctrl-alt-super-space"]));
+    m.insert(ActionId::Container(Edge::Top), parse_vec(&["ctrl-alt-k"]));
     m.insert(ActionId::Container(Edge::Bottom), parse_vec(&["ctrl-alt-j"]));
     m.insert(ActionId::Container(Edge::Left), parse_vec(&["ctrl-alt-h"]));
     m.insert(ActionId::Container(Edge::Right), parse_vec(&["ctrl-alt-l"]));

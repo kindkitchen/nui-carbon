@@ -49,6 +49,14 @@ pub fn entry_str(entry: &KdlEntry) -> Option<&str> {
     }
 }
 
+pub fn entry_id_string(entry: &KdlEntry) -> Option<String> {
+    match entry.value() {
+        KdlValue::String(s) => Some(s.clone()),
+        KdlValue::Integer(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
 pub fn entry_i64(entry: &KdlEntry) -> Option<i64> {
     match entry.value() {
         KdlValue::Integer(n) => i64::try_from(*n).ok(),
@@ -71,6 +79,10 @@ pub fn first_arg_str(node: &KdlNode) -> Option<&str> {
     positional_entries(node).next().and_then(entry_str)
 }
 
+pub fn first_arg_id_string(node: &KdlNode) -> Option<String> {
+    positional_entries(node).next().and_then(entry_id_string)
+}
+
 pub fn first_arg_i64(node: &KdlNode) -> Option<i64> {
     positional_entries(node).next().and_then(entry_i64)
 }
@@ -80,6 +92,13 @@ pub fn prop_str<'a>(node: &'a KdlNode, name: &str) -> Option<&'a str> {
         .iter()
         .find(|e| e.name().is_some_and(|id| id.value() == name))
         .and_then(entry_str)
+}
+
+pub fn prop_id_string(node: &KdlNode, name: &str) -> Option<String> {
+    node.entries()
+        .iter()
+        .find(|e| e.name().is_some_and(|id| id.value() == name))
+        .and_then(entry_id_string)
 }
 
 pub fn prop_i64(node: &KdlNode, name: &str) -> Option<i64> {
@@ -339,14 +358,14 @@ pub fn parse_catalog_kdl(src: &str) -> Result<ParsedCatalogOrMonolithic, String>
                     }
                     inline_sessions.push(sess);
                 } else {
-                    let id = first_arg_str(node)
-                        .or_else(|| prop_str(node, "id"))
+                    let id = prop_id_string(node, "id")
+                        .or_else(|| first_arg_id_string(node))
                         .ok_or_else(|| "catalog session entry missing id".to_string())?;
                     if id.trim().is_empty() {
                         return Err("catalog session id must not be empty".to_string());
                     }
-                    if !catalog.sessions.iter().any(|s| s == id) {
-                        catalog.sessions.push(id.to_string());
+                    if !catalog.sessions.iter().any(|s| s == &id) {
+                        catalog.sessions.push(id);
                     }
                 }
             }
@@ -380,11 +399,21 @@ pub fn parse_catalog_kdl(src: &str) -> Result<ParsedCatalogOrMonolithic, String>
     })
 }
 
+fn resolve_container_edge(node: &KdlNode) -> Result<Edge, String> {
+    if node.name().value() == "container" {
+        let edge_raw = prop_str(node, "edge")
+            .or_else(|| first_arg_str(node))
+            .ok_or_else(|| "container node missing edge name".to_string())?;
+        Edge::parse(edge_raw).ok_or_else(|| format!("unknown container edge '{edge_raw}'"))
+    } else {
+        Edge::parse(node.name().value())
+            .ok_or_else(|| format!("unknown container edge '{}'", node.name().value()))
+    }
+}
+
 fn parse_container_defaults(doc: &KdlDocument, defs: &mut ContainerDefaults) -> Result<(), String> {
     for node in doc.nodes() {
-        let Some(edge) = Edge::parse(node.name().value()) else {
-            return Err(format!("unknown container edge '{}'", node.name().value()));
-        };
+        let edge = resolve_container_edge(node)?;
         let slot = defs.get_mut(edge);
         let size_opt = prop_i64(node, "height")
             .or_else(|| prop_i64(node, "width"))
@@ -410,6 +439,7 @@ fn parse_activities_doc(
     doc: &KdlDocument,
     routes: &mut BTreeMap<ActivityEvent, Vec<ActivityRoute>>,
 ) -> Result<(), String> {
+    let mut named_defs: BTreeMap<String, ActivityRoute> = BTreeMap::new();
     for node in doc.nodes() {
         let name = node.name().value();
         if let Some(ev) = ActivityEvent::parse(name) {
@@ -422,13 +452,40 @@ fn parse_activities_doc(
                 }
             }
         } else if name == "activity" {
-            let ev_str = prop_str(node, "event").or_else(|| prop_str(node, "on")).ok_or_else(|| {
-                "flat activity node requires event=\"...\"".to_string()
-            })?;
+            let route = parse_activity_route_node(node)?;
+            if let Some(ev_str) = prop_str(node, "event").or_else(|| prop_str(node, "on")) {
+                let ev = ActivityEvent::parse(ev_str)
+                    .ok_or_else(|| format!("unknown activity event '{ev_str}'"))?;
+                routes.entry(ev).or_default().push(route);
+            } else {
+                named_defs.insert(route.name.clone(), route);
+            }
+        } else if name == "on" {
+            let ev_str = first_arg_str(node)
+                .or_else(|| prop_str(node, "event"))
+                .ok_or_else(|| "`on` activity block requires an event name".to_string())?;
             let ev = ActivityEvent::parse(ev_str)
                 .ok_or_else(|| format!("unknown activity event '{ev_str}'"))?;
-            let route = parse_activity_route_node(node)?;
-            routes.entry(ev).or_default().push(route);
+            let entry = routes.entry(ev).or_default();
+            if let Some(children) = node.children() {
+                for cnode in children.nodes() {
+                    match cnode.name().value() {
+                        "run" => {
+                            let target_name = first_arg_str(cnode)
+                                .ok_or_else(|| "`run` requires an activity name".to_string())?;
+                            if let Some(def) = named_defs.get(target_name) {
+                                entry.push(def.clone());
+                            } else {
+                                entry.push(parse_activity_route_node(cnode)?);
+                            }
+                        }
+                        "activity" => {
+                            entry.push(parse_activity_route_node(cnode)?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         } else {
             return Err(format!("unknown activity event or node '{name}'"));
         }
@@ -460,7 +517,7 @@ fn parse_activity_route_node(node: &KdlNode) -> Result<ActivityRoute, String> {
             "GitStatus" | "git-status" => Some(BuiltinActivity::GitStatus),
             "Notification" | "Notice" | "notification" => Some(BuiltinActivity::Notification),
             "Vimcp" | "VimcpBlock" | "VimcpTerminal" | "vimcp" => Some(BuiltinActivity::Vimcp),
-            "PiLastSessionByPane" | "pi-last-session-by-pane" => {
+            "PiLastSessionByPane" | "PiLastSession" | "pi-last-session-by-pane" => {
                 Some(BuiltinActivity::PiLastSessionByPane)
             }
             _ => None,
@@ -479,11 +536,10 @@ fn parse_activity_route_node(node: &KdlNode) -> Result<ActivityRoute, String> {
 }
 
 fn parse_client_node(node: &KdlNode) -> Result<ClientPresence, String> {
-    let id = first_arg_str(node)
-        .or_else(|| prop_str(node, "id"))
-        .ok_or_else(|| "client node missing id".to_string())?
-        .to_string();
-    let session = prop_str(node, "session").unwrap_or("1").to_string();
+    let id = prop_id_string(node, "id")
+        .or_else(|| first_arg_id_string(node))
+        .ok_or_else(|| "client node missing id".to_string())?;
+    let session = prop_id_string(node, "session").unwrap_or_else(|| "1".to_string());
     let profile = prop_str(node, "profile").map(str::to_string);
     let mut c = ClientPresence::new(id, session, profile);
 
@@ -809,15 +865,18 @@ fn parse_session_node(
     node: &KdlNode,
     container_defaults: &ContainerDefaults,
 ) -> Result<SessionState, String> {
-    let id = first_arg_str(node)
-        .or_else(|| prop_str(node, "id"))
+    let id = prop_id_string(node, "id")
+        .or_else(|| first_arg_id_string(node))
         .ok_or_else(|| "session missing id".to_string())?;
-    let name = prop_str(node, "name").unwrap_or(id);
+    let name = prop_str(node, "name")
+        .map(str::to_string)
+        .or_else(|| first_arg_str(node).map(str::to_string))
+        .unwrap_or_else(|| id.clone());
     let sequence = prop_u64(node, "sequence").unwrap_or(1);
     let active = prop_usize(node, "active").unwrap_or(1);
     let empty_doc = KdlDocument::new();
     let children = node.children().unwrap_or(&empty_doc);
-    parse_session_children(id, name, sequence, active, children, container_defaults)
+    parse_session_children(&id, &name, sequence, active, children, container_defaults)
 }
 
 fn parse_session_children(
@@ -899,9 +958,7 @@ fn parse_session_containers(
     containers: &mut SessionContainers,
 ) -> Result<(), String> {
     for node in doc.nodes() {
-        let Some(edge) = Edge::parse(node.name().value()) else {
-            return Err(format!("unknown session container '{}'", node.name().value()));
-        };
+        let edge = resolve_container_edge(node)?;
         let slot = containers.get_mut(edge);
         if let Some(sz) = prop_i64(node, "height")
             .or_else(|| prop_i64(node, "width"))
@@ -945,29 +1002,27 @@ fn parse_session_containers(
 }
 
 fn parse_drawer_tab_list(node: &KdlNode) -> Result<DrawerTabList, String> {
-    let active = prop_usize(node, "active").unwrap_or(0);
     let mut tabs = Vec::new();
     if let Some(ch) = node.children() {
         for tn in ch.nodes() {
             if tn.name().value() == "tab" {
-                let name = first_arg_str(tn).unwrap_or("tab").to_string();
-                let terminal = prop_str(tn, "terminal")
-                    .ok_or_else(|| "drawer tab missing terminal=\"...\"".to_string())?
-                    .to_string();
+                let name = first_arg_id_string(tn).unwrap_or_else(|| "tab".to_string());
+                let terminal = prop_id_string(tn, "terminal")
+                    .ok_or_else(|| "drawer tab missing terminal=\"...\"".to_string())?;
                 tabs.push(DrawerTerminalTab { name, terminal });
             }
         }
     }
+    let active = prop_usize(node, "active").unwrap_or(usize::from(!tabs.is_empty()));
     let mut list = DrawerTabList { active, tabs };
     list.clamp_active();
     Ok(list)
 }
 
 fn parse_terminal_node(node: &KdlNode) -> Result<TerminalSpec, String> {
-    let id = first_arg_str(node)
-        .or_else(|| prop_str(node, "id"))
-        .ok_or_else(|| "terminal node missing id".to_string())?
-        .to_string();
+    let id = prop_id_string(node, "id")
+        .or_else(|| first_arg_id_string(node))
+        .ok_or_else(|| "terminal node missing id".to_string())?;
     let command = prop_str(node, "command")
         .map(str::to_string)
         .unwrap_or_else(default_shell_string);
@@ -1040,10 +1095,6 @@ fn parse_window_node(node: &KdlNode, seq: &mut u64) -> Result<WindowState, Strin
         for cn in ch.nodes() {
             match cn.name().value() {
                 "pane" => {
-                    let pname = first_arg_str(cn)
-                        .or_else(|| prop_str(cn, "name"))
-                        .unwrap_or("pane")
-                        .to_string();
                     let uid = match prop_u64(cn, "uid") {
                         Some(u) => u,
                         None => {
@@ -1051,9 +1102,11 @@ fn parse_window_node(node: &KdlNode, seq: &mut u64) -> Result<WindowState, Strin
                             *seq
                         }
                     };
-                    let terminal = prop_str(cn, "terminal")
-                        .ok_or_else(|| format!("pane '{pname}' missing terminal=\"...\""))?
-                        .to_string();
+                    let pname = first_arg_id_string(cn)
+                        .or_else(|| prop_id_string(cn, "name"))
+                        .unwrap_or_else(|| format!("pane-{uid}"));
+                    let terminal = prop_id_string(cn, "terminal")
+                        .ok_or_else(|| format!("pane '{pname}' missing terminal=\"...\""))?;
                     let pi_session = prop_str(cn, "pi-session").map(str::to_string);
                     let pi_command = prop_str(cn, "pi-command").map(str::to_string);
                     panes.push(PaneState {

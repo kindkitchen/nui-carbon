@@ -568,7 +568,17 @@ impl Coordinator {
             dirty: true,
         };
 
+        let active_pane_not_running = self
+            .sessions
+            .get(&sid)
+            .and_then(|o| o.state.active_pane())
+            .and_then(|p| self.sessions.get(&sid)?.state.terminal_by_id(&p.terminal))
+            .is_some_and(|t| t.status != TerminalStatus::Running);
+
         self.clients.insert(cid.clone(), client);
+        if active_pane_not_running {
+            self.open_or_raise_navigation(&cid);
+        }
         self.resize_active_terminals_for_viewer(&cid);
         self.persist_catalog_clients();
     }
@@ -1440,6 +1450,9 @@ impl Coordinator {
             }
             ActionId::DetachPane => {
                 self.detach_focused_pane_from_split(cid);
+            }
+            ActionId::Panel => {
+                self.execute_action(cid, ActionId::Container(Edge::Top));
             }
             ActionId::Container(edge) => {
                 if let Some(c) = self.clients.get_mut(cid) {
